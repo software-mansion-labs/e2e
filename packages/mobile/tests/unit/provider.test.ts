@@ -9,7 +9,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import type { OperationContext, ProviderRecordContext, ProviderRecording, ProviderRecordingResult, ProviderRecordingStopContext } from '@e2e-dev/core/engine';
+import { ConfigurationError, type OperationContext, type ProviderRecordContext, type ProviderRecording, type ProviderRecordingResult, type ProviderRecordingStopContext } from '@e2e-dev/core/engine';
 import type { DeviceLease, DeviceProvider, DeviceRequest } from '../../src/provider.ts';
 import { boot, harness, poolVariableIn, PROJECT_ROOT, type Harness } from '../helpers/harness.ts';
 import { ignoreTrace, noSecrets } from '../helpers/secrets.ts';
@@ -437,6 +437,23 @@ describe('device provider', () => {
     await expect(h.prepare(prepareInfo({}, 2))).rejects.toMatchObject({
       code: 'ENGINE_FAILURE',
       message: expect.stringContaining('could not lease a device: token missing'),
+    });
+  });
+
+  it('keeps a provider\'s configuration error as one, so the run exits INVALID_CONFIG instead of ENGINE_FAILURE', async () => {
+    const unconfigured: DeviceProvider = {
+      name: 'unconfigured',
+      async acquire() {
+        throw new ConfigurationError('INVALID_CONFIG', 'TOY_API_KEY is not set');
+      },
+      async release() {},
+    };
+    const h = harness({ device: unconfigured });
+    const rejection = h.prepare(prepareInfo({}, 1));
+    await expect(rejection).rejects.toBeInstanceOf(ConfigurationError);
+    await expect(rejection).rejects.toMatchObject({
+      code: 'INVALID_CONFIG',
+      message: 'device provider "unconfigured" could not lease a device: TOY_API_KEY is not set',
     });
   });
 
