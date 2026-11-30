@@ -1,0 +1,46 @@
+#!/bin/sh
+# xcrun shim: simulator commands go to Argent Cloud through sim-remote's own
+# xcrun shim; everything else (tool lookups, SDK queries for the runner build)
+# runs on the local Xcode, with these shims off PATH.
+set -eu
+[ -n "${ARGENT_SHIM_LOG:-}" ] && echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) xcrun $*" >>"$ARGENT_SHIM_LOG"
+# `simctl io <udid> recordVideo … <file>`: agent-device waits up to 15 s for <file>, which a local
+# simctl creates on its first frame, then signals the processes it saw. sim-remote writes the movie
+# only once it is stopped, and an exec'd shim changes its command line, which agent-device takes as
+# lost ownership and so never stops it. So this shell stays the recorder agent-device knows, runs
+# sim-remote as a child, creates <file> once sim-remote reports "Recording started", and on SIGINT
+# waits for sim-remote to stop the recording and write the movie. Its output goes to a file first, so
+# a recorder whose daemon is gone (a closed pipe) still writes the movie.
+if [ "${1:-}" = simctl ] && [ "${2:-}" = io ] && [ "${4:-}" = recordVideo ]; then
+    for out; do :; done
+    shift
+    err=$(mktemp "${ARGENT_LEASE_DIR:-${TMPDIR:-/tmp}}/argent-record.XXXXXX")
+    # SIGINT is what stops sim-remote's recording; SIGTERM would kill it with the recording still running
+    # remotely, and a second SIGINT may force-quit it before it writes the movie. So the first stop is
+    # sent once, as SIGINT. sim-remote handles SIGINT only once started: a stop before then is resent.
+    stop= early= seen=
+    trap '[ -n "$stop" ] || { stop=1; [ -n "$seen" ] || early=1; kill -INT "${pid:-}" 2>/dev/null || :; }' INT TERM
+    "$SIM_REMOTE_BIN" simctl "$@" >"$err" 2>&1 &
+    pid=$!
+    until grep -q '^Recording started' "$err" || ! kill -0 "$pid" 2>/dev/null; do sleep 0.1; done
+    seen=1
+    if [ -n "$early" ]; then
+        kill -INT "$pid" 2>/dev/null || :
+    elif [ -z "$stop" ] && grep -q '^Recording started' "$err"; then
+        true >>"$out" || :
+    fi
+    while :; do
+        status=0
+        wait "$pid" || status=$?
+        # A trap interrupts `wait` with 128+signal while sim-remote is still writing the movie.
+        [ "$status" -gt 128 ] && kill -0 "$pid" 2>/dev/null && continue
+        break
+    done
+    cat "$err" >&2 || :
+    rm -f "$err"
+    exit "$status"
+fi
+case "${1:-}" in
+    simctl | devicectl) exec "$ARGENT_SIM_REMOTE_SHIMS/xcrun" "$@" ;;
+esac
+PATH=$ARGENT_HOST_PATH exec /usr/bin/xcrun "$@"
